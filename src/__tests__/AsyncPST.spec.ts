@@ -11,7 +11,9 @@ import {
   AsyncPSTMessage,
   AsyncPSTTask
 } from '../AsyncPST.class.js'
+import { AsyncCacheMissError } from '../AsyncRandomAccessReader.js'
 import type { AsyncRandomAccessReader } from '../AsyncRandomAccessReader.js'
+import { PSTFolder } from '../PSTFolder.class.js'
 
 const enronPath = resolve('./src/__tests__/testdata/enron.pst')
 
@@ -98,6 +100,50 @@ describe('Async PST API', () => {
     await expect(traversal.next()).resolves.toMatchObject({ done: false })
     controller.abort()
     await expect(traversal.next()).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+
+  it('keeps cursor traversal equivalent to iterators after a cache retry', async () => {
+    await using pst = await AsyncPSTFile.open(enronPath)
+    const root = await pst.getRootFolder()
+    const top = (await root.getSubFolders())[0]
+    const lokay = (await top.getSubFolders())[1]
+    const mailbox = (await lokay.getSubFolders())[0]
+    const commercial = (await mailbox.getSubFolders())[0]
+
+    const getNextChildDescriptor = Object.getOwnPropertyDescriptor(
+      PSTFolder.prototype,
+      'getNextChildDescriptor'
+    )!.value as (
+      this: PSTFolder
+    ) => ReturnType<PSTFolder['getNextChildDescriptor']>
+    let misses = 0
+    const cursorSubjects: string[] = []
+    const retry = jest
+      .spyOn(PSTFolder.prototype, 'getNextChildDescriptor')
+      .mockImplementation(function (this: PSTFolder) {
+        const child = getNextChildDescriptor.call(this)
+        if (misses++ === 0) throw new AsyncCacheMissError(0, 1)
+        return child
+      })
+    try {
+      while (true) {
+        const child = await commercial.getNextChild()
+        if (child === null) break
+        cursorSubjects.push((child as AsyncPSTMessage).subject)
+      }
+      expect(cursorSubjects.slice(0, 2)).toEqual([
+        "New OBA's",
+        'I/B Link Capacity for November and December 2001'
+      ])
+    } finally {
+      retry.mockRestore()
+    }
+
+    const iteratorSubjects: string[] = []
+    for await (const child of commercial.children()) {
+      iteratorSubjects.push((child as AsyncPSTMessage).subject)
+    }
+    expect(iteratorSubjects).toEqual(cursorSubjects)
   })
 
   it('honors reader ownership and opening limits', async () => {

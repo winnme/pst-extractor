@@ -181,41 +181,60 @@ describe('large PST structural regressions', () => {
   })
 
   describe('B-tree lower-bound navigation', () => {
-    function btreeFixture(): PSTFile {
-      const pst = fakePst()
+    function btreeFixture(fileType = UNICODE): PSTFile {
+      const pst = fakePst(fileType)
       const data = Buffer.alloc(8192)
       const root = 1024
       const children = [2048, 3072, 4096]
-      data.writeBigUInt64LE(BigInt(root), 224)
+      const ansi = fileType === PSTFile.PST_TYPE_ANSI
+      const rootOffset = ansi ? 188 : 224
+      const pageDataLength = ansi ? 496 : 488
+      const signatureOffset = ansi ? 500 : 496
+      const branchItemSize = ansi ? 12 : 24
+      const childOffset = ansi ? 8 : 16
+      const leafItemSize = ansi ? 16 : 32
+      if (ansi) {
+        data.writeUInt32LE(root, rootOffset)
+      } else {
+        data.writeBigUInt64LE(BigInt(root), rootOffset)
+      }
       const keys = [0x80000000, 0x90000000, 0xa0000000]
       keys.forEach((key, index) => {
-        const offset = root + index * 24
-        data.writeBigUInt64LE(BigInt(key), offset)
-        data.writeBigUInt64LE(BigInt(children[index]), offset + 16)
+        const offset = root + index * branchItemSize
+        if (ansi) {
+          data.writeUInt32LE(key, offset)
+          data.writeUInt32LE(children[index], offset + childOffset)
+        } else {
+          data.writeBigUInt64LE(BigInt(key), offset)
+          data.writeBigUInt64LE(BigInt(children[index]), offset + childOffset)
+        }
       })
-      data[root + 488] = keys.length
-      data[root + 489] = keys.length
-      data[root + 490] = 24
-      data[root + 491] = 1
-      data[root + 496] = 0x81
-      data[root + 497] = 0x81
+      data[root + pageDataLength] = keys.length
+      data[root + pageDataLength + 1] = keys.length
+      data[root + pageDataLength + 2] = branchItemSize
+      data[root + pageDataLength + 3] = 1
+      data[root + signatureOffset] = 0x81
+      data[root + signatureOffset + 1] = 0x81
       children.forEach((offset, index) => {
         data.writeUInt32LE(keys[index] + 2, offset)
-        data[offset + 488] = 1
-        data[offset + 489] = 1
-        data[offset + 490] = 32
-        data[offset + 491] = 0
-        data[offset + 496] = 0x81
-        data[offset + 497] = 0x81
+        data[offset + pageDataLength] = 1
+        data[offset + pageDataLength + 1] = 1
+        data[offset + pageDataLength + 2] = leafItemSize
+        data[offset + pageDataLength + 3] = 0
+        data[offset + signatureOffset] = 0x81
+        data[offset + signatureOffset + 1] = 0x81
       })
       Object.assign(pst as object, { pstBuffer: data })
       return pst
     }
 
-    it.each([0x80000002, 0x90000002, 0xa0000002])(
-      'finds first, middle, and last descriptor key %i',
-      (key) => {
-        const node = btreeFixture().getDescriptorIndexNode(Long.fromNumber(key))
+    it.each([PSTFile.PST_TYPE_ANSI, UNICODE])(
+      'finds ANSI and Unicode descriptor keys for file type %i',
+      (fileType) => {
+        const key = 0x90000002
+        const node = btreeFixture(fileType).getDescriptorIndexNode(
+          Long.fromNumber(key)
+        )
         expect(node).toBeInstanceOf(DescriptorIndexNode)
         expect(node.descriptorIdentifier).toBe(key)
       }

@@ -1,62 +1,89 @@
 # ADR-20260716-native-async-api
 
-## Kontext
+## Context
 
-Die bisherige API öffnet und liest PST-Dateien synchron. Datei-I/O blockiert dadurch den Node.js Event Loop; außerdem war die Named-Property-Map global über alle geöffneten Dateien geteilt. Version 2 soll eine abbrechbare API für Server- und Batch-Anwendungen ergänzen, ohne die synchrone Objektfamilie zu entfernen.
+The existing API opens and reads PST files synchronously. File I/O therefore
+blocks the Node.js event loop, and the named-property map was also shared
+globally across all open files. Version 2 is intended to add a cancellable API
+for server and batch applications without removing the synchronous object
+family.
 
-## Problemdefinition
+## Problem statement
 
-Zu entscheiden ist, ob asynchrones PST-Lesen als native Promise-/Random-Access-API, als Worker-Thread-Fassade oder als ausschließlich asynchrone neue Haupt-API umgesetzt wird. Die Entscheidung umfasst Runtime-Basis, Ownership, Traversierung und Kompatibilität.
+The decision is whether asynchronous PST reading should be implemented as a
+native Promise/random-access API, a worker-thread facade, or an exclusively
+asynchronous replacement main API. It covers the runtime baseline, ownership,
+traversal, and compatibility.
 
-## Kriterienkatalog
+## Criteria
 
-- Event-Loop-Verhalten und Backpressure
-- Migrationsaufwand für bestehende Nutzer
-- Implementierungs- und Betriebsaufwand
-- Erweiterbarkeit für benutzerdefinierte Datenquellen
-- Fehler-, Abbruch- und Ressourcenmodell
+- Event-loop behavior and backpressure
+- Migration effort for existing users
+- Implementation and operational effort
+- Extensibility for custom data sources
+- Error, cancellation, and resource model
 
-## Top 3 Varianten
+## Top 3 alternatives
 
-### 1) Native Async-I/O (gewählt)
+### 1) Native async I/O (selected)
 
-Promise-basierte, positionsbezogene Reader bilden Pfade, FileHandles, Buffer und benutzerdefinierte Quellen einheitlich ab. Eine eigenständige Async-Objektfamilie bietet lazy Traversierung und Attachment-Streaming.
+Promise-based positional readers uniformly support paths, file handles,
+buffers, and custom sources. A dedicated async object family provides lazy
+traversal and attachment streaming.
 
-### 2) Worker-Thread-Fassade (nicht gewählt)
+### 2) Worker-thread facade (not selected)
 
-Der bestehende synchrone Parser läuft unverändert in Workern. Das isoliert CPU- und I/O-Blocking, verursacht aber Kopier-, Pool- und Deployment-Aufwand und erschwert benutzerdefinierte Reader.
+The existing synchronous parser runs unchanged in workers. This isolates CPU
+and I/O blocking, but adds copying, pooling, and deployment overhead and makes
+custom readers more difficult.
 
-### 3) Async-first mit Entfernung der Sync-API (nicht gewählt)
+### 3) Async-first with removal of the sync API (not selected)
 
-Alle Parserpfade und Objekte werden ersetzt. Das liefert langfristig die kleinste Oberfläche, erzwingt aber eine sofortige Migration aller Nutzer.
+All parser paths and objects are replaced. This produces the smallest surface
+in the long term, but forces every user to migrate immediately.
 
-## Tabellarische Gegenüberstellung
+## Comparison table
 
-| Kriterium                         | Gewicht | Native Async | Worker-Fassade | Async-first |
-| --------------------------------- | ------: | -----------: | -------------: | ----------: |
-| Event Loop / Backpressure         |    30 % |            5 |              4 |           5 |
-| Migration                         |    25 % |            4 |              5 |           1 |
-| Implementierungs-/Betriebsaufwand |    20 % |            4 |              2 |           1 |
-| Datenquellen                      |    15 % |            5 |              2 |           5 |
-| Lifecycle / Abbruch               |    10 % |            5 |              3 |           5 |
+| Criterion                        | Weight | Native async | Worker facade | Async-first |
+| -------------------------------- | -----: | -----------: | ------------: | ----------: |
+| Event loop / backpressure        |   30 % |            5 |             4 |           5 |
+| Migration                        |   25 % |            4 |             5 |           1 |
+| Implementation/operations effort |   20 % |            4 |             2 |           1 |
+| Data sources                     |   15 % |            5 |             2 |           5 |
+| Lifecycle / cancellation         |   10 % |            5 |             3 |           5 |
 
-## Gewichtete Bewertung
+## Weighted evaluation
 
-Native Async erreicht 4,45/5, die Worker-Fassade 3,45/5 und Async-first 3,15/5. Native Async bietet das beste Verhältnis aus kontrollierbarer Migration, Datenquellenflexibilität und Laufzeitverhalten.
+Native async scores 4.45/5, the worker facade 3.45/5, and async-first 3.15/5.
+Native async provides the best balance of controlled migration, data-source
+flexibility, and runtime behavior.
 
-## Begründete Entscheidung
+## Decision rationale
 
-Version 2 ergänzt `AsyncPSTFile.open()` und eine eigenständige Async-Objektfamilie. Reader sind positionsbezogen und liefern exakte Bereiche. Pfad- und Buffer-Reader gehören der PST-Instanz; benutzerdefinierte Reader bleiben standardmäßig beim Aufrufer. `AbortSignal`, stabile Fehlercodes und idempotentes Schließen gelten über die gesamte neue Oberfläche.
+Version 2 adds `AsyncPSTFile.open()` and a dedicated async object family.
+Readers are positional and return exact ranges. Path and buffer readers belong to
+the PST instance; custom readers remain caller-owned by default. `AbortSignal`,
+stable error codes, and idempotent close apply across the new surface.
 
-Node.js 22 und pnpm werden verbindlich. Die Anhebung sowie die Korrektur der fälschlich statischen, dateispezifischen Named-Property-Map rechtfertigen Version 2.0.0. Die synchrone Objektfamilie bleibt verfügbar.
+Node.js 22 and pnpm become required. The upgrade and correction of the
+incorrectly static, file-specific named-property map justify version 2.0.0. The
+synchronous object family remains available.
 
-Worker Threads sind kein Bestandteil dieser Änderung. Benchmarks messen Durchsatz, Event-Loop-Delay und Speicher. Ein Worker-Pool wird nur als separates Vorhaben bewertet, wenn CPU-Parsing messbar blockiert.
+Worker threads are not part of this change. Benchmarks measure throughput,
+event-loop delay, and memory. A worker pool will be evaluated only as a
+separate initiative if CPU parsing measurably blocks.
 
-## Konsequenzen
+## Consequences
 
-- Anwendungen können mehrere Dateien und unabhängige Ordneriteratoren sicher parallel verwenden.
-- Attachment-Streaming ist der Standard; vollständiges Puffern wird über Limits begrenzt.
-- Der kompatible `getNextChild()`-Cursor bleibt zustandsbehaftet und nicht parallel nutzbar.
-- Die alten statischen Property-Map-Methoden entfallen zugunsten von `PSTFile`-Instanzmethoden.
-- Bestehende Nutzer müssen auf Node.js 22 aktualisieren, können ihre synchrone Traversierung aber beibehalten.
-- CPU-intensive Parserteile werden weiter beobachtet und anhand des Benchmarks bewertet.
+- Applications can safely use multiple files and independent folder iterators in
+  parallel.
+- Attachment streaming is the default; complete buffering is constrained by
+  limits.
+- The compatible `getNextChild()` cursor remains stateful and cannot be used in
+  parallel.
+- The old static property-map methods are removed in favor of `PSTFile`
+  instance methods.
+- Existing users must upgrade to Node.js 22, but can retain their synchronous
+  traversal.
+- CPU-intensive parser parts remain under observation and will be evaluated
+  through the benchmark.

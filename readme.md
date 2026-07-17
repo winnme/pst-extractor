@@ -90,20 +90,24 @@ are deduplicated, and compressed parser blocks use asynchronous zlib.
 
 ### Benchmark
 
-Der Benchmark traversiert rekursiv alle Ordner und Nachrichten, lädt Nachrichtentexte und erfasst Attachment-Metadaten. Sync und Async laufen in getrennten Prozessen. Standardmäßig werden ein Warm-up, fünf Messläufe und zwei Archive pro Messlauf verwendet:
+The benchmark recursively traverses all folders and messages, loads message
+bodies, and records attachment metadata. Sync and async run in separate
+processes. By default it uses one warm-up, five measured runs, and two archives
+per run:
 
 ```bash
 pnpm run benchmark
 ```
 
-Parameter können nach `--` übergeben werden:
+Arguments can be passed after `--`:
 
 ```bash
 pnpm run benchmark -- /path/to/archive.pst \
   --warmup 2 --iterations 10 --concurrency 4 --stream-attachments
 ```
 
-`--stream-attachments` liest zusätzlich sämtliche Attachment-Daten und verlängert den Lauf entsprechend.
+`--stream-attachments` additionally reads all attachment data and therefore
+extends the run accordingly.
 
 The short CI workload is available as `make benchmark-smoke`. Reproducible
 comparison results, fixture hashes, commit IDs, environment details, and raw

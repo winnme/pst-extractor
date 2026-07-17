@@ -14,6 +14,7 @@ import { PSTActivity } from './PSTActivity.class.js'
 import { PSTAppointment } from './PSTAppointment.class.js'
 import { PSTAttachment } from './PSTAttachment.class.js'
 import { PSTContact } from './PSTContact.class.js'
+import { DescriptorIndexNode } from './DescriptorIndexNode.class.js'
 import { PSTFolder } from './PSTFolder.class.js'
 import { PSTMessage } from './PSTMessage.class.js'
 import { PSTMessageStore } from './PSTMessageStore.class.js'
@@ -390,6 +391,41 @@ export class AsyncPSTMessageStore extends AsyncPSTObject<PSTMessageStore> {}
 export interface AsyncPSTMessageStore extends Readonly<PSTMessageStore> {}
 
 export class AsyncPSTFolder extends AsyncPSTObject<PSTFolder> {
+  private nextChildDescriptor(
+    folder: PSTFolder,
+    options: AsyncOperationOptions
+  ): Promise<DescriptorIndexNode | null> {
+    return this.owner.execute(() => {
+      const checkpoint = folder.childCursorPosition
+      try {
+        return folder.getNextChildDescriptor()
+      } catch (error) {
+        folder.moveChildCursorTo(checkpoint)
+        throw error
+      }
+    }, options)
+  }
+
+  private async materializeChild(
+    folder: PSTFolder,
+    descriptor: DescriptorIndexNode,
+    options: AsyncOperationOptions
+  ): Promise<AsyncPSTObject | null> {
+    const table = await this.owner.execute(
+      () => folder.loadChildTable(descriptor),
+      options
+    )
+    const localDescriptors = await this.owner.execute(
+      () => folder.loadChildLocalDescriptors(descriptor),
+      options
+    )
+    return prepareWrappedObject(
+      this.owner,
+      folder.createChildFromTable(descriptor, table, localDescriptors),
+      options
+    )
+  }
+
   public async getSubFolders(
     options: AsyncOperationOptions = {}
   ): Promise<AsyncPSTFolder[]> {
@@ -409,29 +445,10 @@ export class AsyncPSTFolder extends AsyncPSTObject<PSTFolder> {
   public async getNextChild(
     options: AsyncOperationOptions = {}
   ): Promise<AsyncPSTObject | null> {
-    const value = await this.owner.execute(() => {
-      const checkpoint = this.value.childCursorPosition
-      try {
-        return this.value.getNextChildDescriptor()
-      } catch (error) {
-        this.value.moveChildCursorTo(checkpoint)
-        throw error
-      }
-    }, options)
-    if (value === null) return null
-    const table = await this.owner.execute(
-      () => this.value.loadChildTable(value),
-      options
-    )
-    const localDescriptors = await this.owner.execute(
-      () => this.value.loadChildLocalDescriptors(value),
-      options
-    )
-    return prepareWrappedObject(
-      this.owner,
-      this.value.createChildFromTable(value, table, localDescriptors),
-      options
-    )
+    const descriptor = await this.nextChildDescriptor(this.value, options)
+    return descriptor === null
+      ? null
+      : this.materializeChild(this.value, descriptor, options)
   }
 
   public subFolders(
@@ -453,6 +470,7 @@ export class AsyncPSTFolder extends AsyncPSTObject<PSTFolder> {
   public children(
     options: AsyncOperationOptions = {}
   ): AsyncIterable<AsyncPSTObject> {
+    const folder = this
     const owner = this.owner
     const original = this.value
     return {
@@ -477,15 +495,7 @@ export class AsyncPSTFolder extends AsyncPSTObject<PSTFolder> {
         let row = 0
         const limit = owner.limits.maxTableRows ?? Number.POSITIVE_INFINITY
         while (true) {
-          const next = await owner.execute(() => {
-            const checkpoint = cursor.childCursorPosition
-            try {
-              return cursor.getNextChildDescriptor()
-            } catch (error) {
-              cursor.moveChildCursorTo(checkpoint)
-              throw error
-            }
-          }, options)
+          const next = await folder.nextChildDescriptor(cursor, options)
           if (next === null) {
             return
           }
@@ -495,19 +505,7 @@ export class AsyncPSTFolder extends AsyncPSTObject<PSTFolder> {
               `Folder table exceeds configured row limit ${limit}`
             )
           }
-          const table = await owner.execute(
-            () => cursor.loadChildTable(next),
-            options
-          )
-          const localDescriptors = await owner.execute(
-            () => cursor.loadChildLocalDescriptors(next),
-            options
-          )
-          const wrapped = await prepareWrappedObject(
-            owner,
-            cursor.createChildFromTable(next, table, localDescriptors),
-            options
-          )
+          const wrapped = await folder.materializeChild(cursor, next, options)
           if (wrapped) {
             yield wrapped
           }

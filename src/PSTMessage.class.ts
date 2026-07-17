@@ -24,6 +24,9 @@ enum PidTagMessageFlags {
   MSGFLAG_RESEND = 0x80
 }
 
+const RECIPIENT_TABLE_DESCRIPTOR = 0x0692
+const ATTACHMENT_TABLE_DESCRIPTOR = 0x0671
+
 export class PSTMessage extends PSTObject {
   private recipientTable: PSTTable7C | null = null
   private attachmentTable: PSTTable7C | null = null
@@ -197,27 +200,8 @@ export class PSTMessage extends PSTObject {
    */
   private processRecipients(): void {
     try {
-      const recipientTableKey = 0x0692
-      if (
-        this.recipientTable == null &&
-        this.localDescriptorItems != null &&
-        this.localDescriptorItems.has(recipientTableKey)
-      ) {
-        const item: PSTDescriptorItem | undefined =
-          this.localDescriptorItems.get(recipientTableKey)
-        let descriptorItems: Map<number, PSTDescriptorItem> | null = new Map()
-        if (
-          item &&
-          item.subNodeOffsetIndexIdentifierLong.greaterThan(Long.ZERO)
-        ) {
-          descriptorItems = this.pstFile.getPSTDescriptorItems(
-            item.subNodeOffsetIndexIdentifierLong
-          )
-        }
-        this.recipientTable = new PSTTable7C(
-          new PSTNodeInputStream(this.pstFile, item),
-          descriptorItems
-        )
+      if (this.recipientTable === null) {
+        this.recipientTable = this.loadTable(RECIPIENT_TABLE_DESCRIPTOR)
       }
     } catch (_err) {
       rethrowAsyncCacheMiss(_err)
@@ -466,27 +450,30 @@ export class PSTMessage extends PSTObject {
    * @memberof PSTMessage
    */
   private processAttachments(): void {
-    const attachmentTableKey = 0x0671
+    if (this.attachmentTable === null) {
+      this.attachmentTable = this.loadTable(ATTACHMENT_TABLE_DESCRIPTOR)
+    }
+  }
+
+  /** Load a message subtable when its descriptor is available. */
+  private loadTable(tableDescriptor: number): PSTTable7C | null {
     if (
-      this.attachmentTable == null &&
-      this.localDescriptorItems != null &&
-      this.localDescriptorItems.has(attachmentTableKey)
+      this.localDescriptorItems === null ||
+      !this.localDescriptorItems.has(tableDescriptor)
     ) {
-      const item = this.localDescriptorItems.get(attachmentTableKey)
-      let descriptorItems: Map<number, PSTDescriptorItem> = new Map()
-      if (
-        item &&
-        item.subNodeOffsetIndexIdentifierLong.greaterThan(Long.ZERO)
-      ) {
-        descriptorItems = this.pstFile.getPSTDescriptorItems(
-          item.subNodeOffsetIndexIdentifierLong
-        )
-      }
-      this.attachmentTable = new PSTTable7C(
-        new PSTNodeInputStream(this.pstFile, item),
-        descriptorItems
+      return null
+    }
+    const item = this.localDescriptorItems.get(tableDescriptor)
+    let descriptorItems: Map<number, PSTDescriptorItem> | null = new Map()
+    if (item && item.subNodeOffsetIndexIdentifierLong.greaterThan(Long.ZERO)) {
+      descriptorItems = this.pstFile.getPSTDescriptorItems(
+        item.subNodeOffsetIndexIdentifierLong
       )
     }
+    return new PSTTable7C(
+      new PSTNodeInputStream(this.pstFile, item),
+      descriptorItems
+    )
   }
 
   /**

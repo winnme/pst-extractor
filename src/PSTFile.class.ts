@@ -20,6 +20,48 @@ export interface PSTRandomAccessSource {
   decompressSync?(data: Buffer): Buffer
 }
 
+interface BTreeLayout {
+  readonly descriptorRootOffset: number
+  readonly offsetRootOffset: number
+  readonly signatureOffset: number
+  readonly pageDataLength: number
+  readonly branchItemSize: number
+  readonly branchChildOffset: number
+  readonly descriptorLeafItemSize: number
+  readonly offsetLeafItemSize: number
+  readonly offsetLength: number
+}
+
+const ANSI_BTREE_LAYOUT: BTreeLayout = {
+  descriptorRootOffset: 188,
+  offsetRootOffset: 196,
+  signatureOffset: 500,
+  pageDataLength: 496,
+  branchItemSize: 12,
+  branchChildOffset: 8,
+  descriptorLeafItemSize: 16,
+  offsetLeafItemSize: 12,
+  offsetLength: 4
+}
+
+const UNICODE_BTREE_LAYOUT: BTreeLayout = {
+  descriptorRootOffset: 224,
+  offsetRootOffset: 240,
+  signatureOffset: 496,
+  pageDataLength: 488,
+  branchItemSize: 24,
+  branchChildOffset: 16,
+  descriptorLeafItemSize: 32,
+  offsetLeafItemSize: 24,
+  offsetLength: 8
+}
+
+const UNICODE_2013_BTREE_LAYOUT: BTreeLayout = {
+  ...UNICODE_BTREE_LAYOUT,
+  signatureOffset: 0x1000 - 24,
+  pageDataLength: 4056
+}
+
 function formatGuid(bytes: readonly number[]): string {
   const hex = bytes.map((byte) => byte.toString(16).padStart(2, '0')).join('')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
@@ -100,6 +142,15 @@ export class PSTFile {
   // position in file
   private position = 0
   private readonly scalarScratch = Buffer.allocUnsafe(8)
+
+  private get btreeLayout(): BTreeLayout {
+    if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
+      return ANSI_BTREE_LAYOUT
+    }
+    return this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE
+      ? UNICODE_2013_BTREE_LAYOUT
+      : UNICODE_BTREE_LAYOUT
+  }
 
   /**
    * Creates an instance of PSTFile.  File is opened in constructor.
@@ -522,11 +573,52 @@ export class PSTFile {
    * @memberof PSTFile
    */
   private extractLEFileOffset(startOffset: Long): Long {
-    const length = this._pstFileType == PSTFile.PST_TYPE_ANSI ? 4 : 8
+    const length = this.btreeLayout.offsetLength
     const position = startOffset.toNumber()
     this.readSync(this.scalarScratch, length, position)
     this.position = position + length
     return PSTUtil.convertLittleEndianBytesToLong(this.scalarScratch, 0, length)
+  }
+
+  private getBtreeRootOffset(descTree: boolean): Long {
+    const layout = this.btreeLayout
+    return this.extractLEFileOffset(
+      Long.fromValue(
+        descTree ? layout.descriptorRootOffset : layout.offsetRootOffset
+      )
+    )
+  }
+
+  private readBtreeSignature(
+    btreeStartOffset: Long,
+    layout: BTreeLayout
+  ): Buffer {
+    const signature = Buffer.alloc(2)
+    this.seek(btreeStartOffset.add(layout.signatureOffset))
+    this.readCompletely(signature)
+    return signature
+  }
+
+  private readBtreePageMetadata(): {
+    numberOfItems: number
+    itemSize: number
+    levelsToLeaf: number
+  } {
+    let numberOfItems: number
+    if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
+      const count = Buffer.alloc(2)
+      this.readCompletely(count)
+      numberOfItems = PSTUtil.convertLittleEndianBytesToLong(count).toNumber()
+      this.readCompletely(count) // maxNumberOfItems
+    } else {
+      numberOfItems = this.read()
+      this.read() // maxNumberOfItems
+    }
+    return {
+      numberOfItems,
+      itemSize: this.read(),
+      levelsToLeaf: this.read()
+    }
   }
 
   /**
@@ -538,72 +630,25 @@ export class PSTFile {
    * @memberof PSTFile
    */
   private findBtreeItem(index: Long, descTree: boolean): Buffer {
-    let btreeStartOffset: Long
-    let fileTypeAdjustment: number
-
-    // first find the starting point for the offset index
-    if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-      btreeStartOffset = this.extractLEFileOffset(Long.fromValue(196))
-      if (descTree) {
-        btreeStartOffset = this.extractLEFileOffset(Long.fromValue(188))
-      }
-    } else {
-      btreeStartOffset = this.extractLEFileOffset(Long.fromValue(240))
-      if (descTree) {
-        btreeStartOffset = this.extractLEFileOffset(Long.fromValue(224))
-      }
-    }
+    const layout = this.btreeLayout
+    let btreeStartOffset = this.getBtreeRootOffset(descTree)
 
     // okay, what we want to do is navigate the tree until you reach the bottom....
     // try and read the index b-tree
-    let buffer = Buffer.alloc(2)
-    if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-      fileTypeAdjustment = 500
-    } else if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
-      fileTypeAdjustment = 0x1000 - 24
-    } else {
-      fileTypeAdjustment = 496
-    }
-    this.seek(btreeStartOffset.add(fileTypeAdjustment))
-    this.readCompletely(buffer)
-
-    const b2 = Buffer.alloc(2)
-    b2[0] = 0xff80
-    b2[1] = 0xff81
+    let buffer = this.readBtreeSignature(btreeStartOffset, layout)
+    const expectedSignature = descTree ? 0x81 : 0x80
 
     // ensure apples to apples comparison
-    while (
-      (buffer[0] === b2[0] && buffer[1] === b2[0] && !descTree) ||
-      (buffer[0] === b2[1] && buffer[1] === b2[1] && descTree)
-    ) {
+    while (buffer[0] === expectedSignature && buffer[1] === expectedSignature) {
       // get the rest of the data
-      let len: number
-      if (this._pstFileType == PSTFile.PST_TYPE_ANSI) {
-        len = 496
-      } else if (this._pstFileType == PSTFile.PST_TYPE_2013_UNICODE) {
-        len = 4056
-      } else {
-        len = 488
-      }
-      const branchNodeItems = Buffer.alloc(len)
+      const branchNodeItems = Buffer.alloc(layout.pageDataLength)
       this.seek(btreeStartOffset)
       this.readCompletely(branchNodeItems)
 
       // console.log('PSTFile::findBtreeItem btreeStartOffset = ' + btreeStartOffset);
 
-      let numberOfItems = 0
-      if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
-        const numberOfItemsBytes = Buffer.alloc(2)
-        this.readCompletely(numberOfItemsBytes)
-        numberOfItems =
-          PSTUtil.convertLittleEndianBytesToLong(numberOfItemsBytes).toNumber()
-        this.readCompletely(numberOfItemsBytes)
-      } else {
-        numberOfItems = this.read()
-        this.read() // maxNumberOfItems
-      }
-      const itemSize = this.read() // itemSize
-      const levelsToLeaf = this.read()
+      const { numberOfItems, itemSize, levelsToLeaf } =
+        this.readBtreePageMetadata()
 
       if (numberOfItems < 1 || itemSize < 1) {
         throw new PSTError(
@@ -613,9 +658,7 @@ export class PSTFile {
       }
 
       if (levelsToLeaf > 0) {
-        const branchItemSize =
-          this._pstFileType === PSTFile.PST_TYPE_ANSI ? 12 : 24
-        if (itemSize !== branchItemSize) {
+        if (itemSize !== layout.branchItemSize) {
           throw new PSTError(
             'CORRUPT_DATA',
             `Invalid B-tree branch item size ${itemSize}`
@@ -627,82 +670,44 @@ export class PSTFile {
         let childIndex = 0
         for (let x = 0; x < numberOfItems; x++) {
           const firstKey = this.extractLEFileOffset(
-            btreeStartOffset.add(x * branchItemSize)
+            btreeStartOffset.add(x * layout.branchItemSize)
           )
           if (firstKey.greaterThan(index)) {
             break
           }
           childIndex = x
         }
-        const childOffsetField =
-          this._pstFileType === PSTFile.PST_TYPE_ANSI ? 8 : 16
         btreeStartOffset = this.extractLEFileOffset(
-          btreeStartOffset.add(childIndex * branchItemSize + childOffsetField)
+          btreeStartOffset.add(
+            childIndex * layout.branchItemSize + layout.branchChildOffset
+          )
         )
-        this.seek(btreeStartOffset.add(fileTypeAdjustment))
-        this.readCompletely(buffer)
+        buffer = this.readBtreeSignature(btreeStartOffset, layout)
       } else {
         // we are at the bottom of the tree...
         // we want to get our file offset!
         for (let x = 0; x < numberOfItems; x++) {
-          if (this._pstFileType == PSTFile.PST_TYPE_ANSI) {
-            if (descTree) {
-              // The 32-bit descriptor index b-tree leaf node item
-              buffer = Buffer.alloc(4)
-              this.seek(btreeStartOffset.add(x * 16))
+          if (descTree) {
+            const itemSize = layout.descriptorLeafItemSize
+            buffer = Buffer.alloc(4)
+            this.seek(btreeStartOffset.add(x * itemSize))
+            this.readCompletely(buffer)
+            if (PSTUtil.convertLittleEndianBytesToLong(buffer).equals(index)) {
+              buffer = Buffer.alloc(itemSize)
+              this.seek(btreeStartOffset.add(x * itemSize))
               this.readCompletely(buffer)
-              if (
-                PSTUtil.convertLittleEndianBytesToLong(buffer).equals(index)
-              ) {
-                // give me the offset index please!
-                buffer = Buffer.alloc(16)
-                this.seek(btreeStartOffset.add(x * 16))
-                this.readCompletely(buffer)
-                return buffer
-              }
-            } else {
-              // The 32-bit (file) offset index item
-              const indexIdOfFirstChildNode = this.extractLEFileOffset(
-                btreeStartOffset.add(x * 12)
-              )
-              if (indexIdOfFirstChildNode.equals(index)) {
-                // we found it!
-                buffer = Buffer.alloc(12)
-                this.seek(btreeStartOffset.add(x * 12))
-                this.readCompletely(buffer)
-                // console.log('PSTFile::findBtreeItem ' + index.toString() + ' found!');
-                return buffer
-              }
+              return buffer
             }
           } else {
-            if (descTree) {
-              // The 64-bit descriptor index b-tree leaf node item
-              buffer = Buffer.alloc(4)
-              this.seek(btreeStartOffset.add(x * 32))
+            const itemSize = layout.offsetLeafItemSize
+            const indexIdOfFirstChildNode = this.extractLEFileOffset(
+              btreeStartOffset.add(x * itemSize)
+            )
+            if (indexIdOfFirstChildNode.equals(index)) {
+              buffer = Buffer.alloc(itemSize)
+              this.seek(btreeStartOffset.add(x * itemSize))
               this.readCompletely(buffer)
-              if (
-                PSTUtil.convertLittleEndianBytesToLong(buffer).equals(index)
-              ) {
-                // give me the offset index please!
-                buffer = Buffer.alloc(32)
-                this.seek(btreeStartOffset.add(x * 32))
-                this.readCompletely(buffer)
-                // console.log('PSTFile::findBtreeItem ' + index.toString() + ' found!');
-                return buffer
-              }
-            } else {
-              // The 64-bit (file) offset index item
-              const indexIdOfFirstChildNode = this.extractLEFileOffset(
-                btreeStartOffset.add(x * 24)
-              )
-              if (indexIdOfFirstChildNode.equals(index)) {
-                // we found it
-                buffer = Buffer.alloc(24)
-                this.seek(btreeStartOffset.add(x * 24))
-                this.readCompletely(buffer)
-                // console.log('PSTFile::findBtreeItem ' + index.toString() + ' found!');
-                return buffer
-              }
+              return buffer
             }
           }
         }
@@ -878,14 +883,8 @@ export class PSTFile {
    */
   public getChildDescriptorTree() {
     if (!this.childrenDescriptorTree) {
-      let btreeStartOffset = Long.ZERO
-      if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-        btreeStartOffset = this.extractLEFileOffset(Long.fromValue(188))
-      } else {
-        btreeStartOffset = this.extractLEFileOffset(Long.fromValue(224))
-      }
       this.childrenDescriptorTree = new Map()
-      this.processDescriptorBTree(btreeStartOffset)
+      this.processDescriptorBTree(this.getBtreeRootOffset(true))
     }
     return this.childrenDescriptorTree
   }
@@ -897,71 +896,28 @@ export class PSTFile {
    * @memberof PSTFile
    */
   private processDescriptorBTree(btreeStartOffset: Long) {
-    let fileTypeAdjustment: number
-
-    let temp = Buffer.alloc(2)
-    if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-      fileTypeAdjustment = 500
-    } else if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
-      fileTypeAdjustment = 0x1000 - 24
-    } else {
-      fileTypeAdjustment = 496
-    }
-    this.seek(btreeStartOffset.add(fileTypeAdjustment))
-    this.readCompletely(temp)
+    const layout = this.btreeLayout
+    let temp = this.readBtreeSignature(btreeStartOffset, layout)
 
     if (temp[0] == 129 && temp[1] == 129) {
-      if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-        this.seek(btreeStartOffset.add(496))
-      } else if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
-        this.seek(btreeStartOffset.add(4056))
-      } else {
-        this.seek(btreeStartOffset.add(488))
-      }
-
-      let numberOfItems = 0
-      if (this._pstFileType === PSTFile.PST_TYPE_2013_UNICODE) {
-        const numberOfItemsBytes = Buffer.alloc(2)
-        this.readCompletely(numberOfItemsBytes)
-        numberOfItems =
-          PSTUtil.convertLittleEndianBytesToLong(numberOfItemsBytes).toNumber()
-        this.readCompletely(numberOfItemsBytes)
-        const maxNumberOfItems =
-          PSTUtil.convertLittleEndianBytesToLong(numberOfItemsBytes).toNumber()
-      } else {
-        numberOfItems = this.read()
-        this.read() // maxNumberOfItems
-      }
-      this.read() // itemSize
-      const levelsToLeaf: number = this.read()
+      this.seek(btreeStartOffset.add(layout.pageDataLength))
+      const { numberOfItems, levelsToLeaf } = this.readBtreePageMetadata()
 
       if (levelsToLeaf > 0) {
         for (let x = 0; x < numberOfItems; x++) {
-          if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-            const branchNodeItemStartIndex = btreeStartOffset.add(12 * x)
-            const nextLevelStartsAt = this.extractLEFileOffset(
-              branchNodeItemStartIndex.add(8)
-            )
-            this.processDescriptorBTree(nextLevelStartsAt)
-          } else {
-            const branchNodeItemStartIndex = btreeStartOffset.add(24 * x)
-            const nextLevelStartsAt = this.extractLEFileOffset(
-              branchNodeItemStartIndex.add(16)
-            )
-            this.processDescriptorBTree(nextLevelStartsAt)
-          }
+          const branchNodeItemStartIndex = btreeStartOffset.add(
+            layout.branchItemSize * x
+          )
+          const nextLevelStartsAt = this.extractLEFileOffset(
+            branchNodeItemStartIndex.add(layout.branchChildOffset)
+          )
+          this.processDescriptorBTree(nextLevelStartsAt)
         }
       } else {
         for (let x = 0; x < numberOfItems; x++) {
-          if (this._pstFileType === PSTFile.PST_TYPE_ANSI) {
-            this.seek(btreeStartOffset.add(x * 16))
-            temp = Buffer.alloc(16)
-            this.readCompletely(temp)
-          } else {
-            this.seek(btreeStartOffset.add(x * 32))
-            temp = Buffer.alloc(32)
-            this.readCompletely(temp)
-          }
+          this.seek(btreeStartOffset.add(x * layout.descriptorLeafItemSize))
+          temp = Buffer.alloc(layout.descriptorLeafItemSize)
+          this.readCompletely(temp)
 
           const tempNode = new DescriptorIndexNode(temp, this._pstFileType)
 
